@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -21,8 +24,15 @@ func logError(err error) {
 func main() {
 	router := mux.NewRouter()
 
-	service := service.NewInMemoryRecordService()
-	api := api.NewAPI(&service)
+	// Initialize SQLite service
+	dbPath := "data/timetravel.db"
+	recordService, err := service.NewSQLiteRecordService(dbPath)
+	if err != nil {
+		log.Fatalf("failed to initialize database: %v", err)
+	}
+	defer recordService.Close()
+
+	api := api.NewAPI(recordService)
 
 	apiRoute := router.PathPrefix("/api/v1").Subrouter()
 	apiRoute.Path("/health").HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -30,6 +40,13 @@ func main() {
 		logError(err)
 	})
 	api.CreateRoutes(apiRoute)
+
+	apiV2Route := router.PathPrefix("/api/v2").Subrouter()
+	apiV2Route.Path("/health").HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		err := json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		logError(err)
+	})
+	api.CreateRoutesV2(apiV2Route)
 
 	address := "127.0.0.1:8000"
 	srv := &http.Server{
@@ -39,6 +56,25 @@ func main() {
 		ReadTimeout:  15 * time.Second,
 	}
 
+	// Handle graceful shutdown
+	go func() {
+		sigint := make(chan os.Signal, 1)
+		signal.Notify(sigint, os.Interrupt, syscall.SIGTERM)
+		<-sigint
+
+		log.Println("shutting down server...")
+		if err := srv.Close(); err != nil {
+			log.Printf("error closing server: %v", err)
+		}
+		if err := recordService.Close(); err != nil {
+			log.Printf("error closing database: %v", err)
+		}
+		os.Exit(0)
+	}()
+
 	log.Printf("listening on %s", address)
-	log.Fatal(srv.ListenAndServe())
+	log.Printf("database: %s", dbPath)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("server error: %v", err)
+	}
 }
